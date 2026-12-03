@@ -47,6 +47,7 @@ st.caption(
     "Evaluación de perfiles en ligas europeas: cruce entre volumen (_total), eficiencia (_p90), minutos y edad."
 )
 
+
 @st.cache_data(ttl=600, show_spinner=False)
 def cargar_datos_fbref(temporada: str, liga: str) -> pd.DataFrame:
     query = text(
@@ -63,6 +64,7 @@ def cargar_datos_fbref(temporada: str, liga: str) -> pd.DataFrame:
     cols_numericas = [
         "age", "mp", "starts", "min", "90s",
         "gls_total", "ast_total", "g+a_total", "g_pk_total", "pk_total",
+        "crdy_total", "crdr_total",
         "gls_p90", "ast_p90", "g+a_p90", "g_pk_p90",
     ]
     for c in cols_numericas:
@@ -155,7 +157,11 @@ try:
             rango_edad = (edad_min_abs, edad_max_abs)
             st.caption(f"Edad disponible: {edad_min_abs}")
     with col_sub4:
-        buscar_jugador = st.text_input("Buscar Jugador", placeholder="Ej. Yamal, Raphinha...", key="p4_buscar").strip()
+        buscar_jugador = st.text_input(
+            "Buscar Jugador",
+            placeholder="Ej. Yamal, Raphinha...",
+            key="p4_buscar",
+        ).strip()
 
     df_filtrado = df_liga[df_liga["min"] >= min_minutos].copy()
     if equipo_filtro != "Todos los equipos":
@@ -171,7 +177,10 @@ try:
         df_filtrado = df_filtrado[df_filtrado["player"].str.contains(buscar_jugador, case=False, na=False)]
 
     if df_filtrado.empty:
-        st.warning("Ningún jugador cumple con todos los filtros actuales. Prueba bajar el mínimo de minutos o ampliar edad/posición.")
+        st.warning(
+            "Ningún jugador cumple con todos los filtros actuales. "
+            "Prueba bajar el mínimo de minutos o ampliar edad/posición."
+        )
         st.stop()
 
     prom_vol = float(df_filtrado["g+a_total"].mean()) if "g+a_total" in df_filtrado.columns else 0.0
@@ -198,8 +207,13 @@ try:
     # ---------------------------------------------------------
     # 4. PESTAÑAS ANALÍTICAS PARA SCOUTING Y ANÁLISIS
     # ---------------------------------------------------------
-    tab_mapa, tab_comp, tab_notas = st.tabs(
-        ["📈 Volumen vs. Eficiencia", "⚔️ Ranking y Comparador", "📝 Nota de Scouting"]
+    tab_mapa, tab_def, tab_comp, tab_notas = st.tabs(
+        [
+            "📈 Volumen vs. Eficiencia",
+            "🛡️ Minutos y Rol Defensivo",
+            "⚔️ Ranking y Comparador",
+            "📝 Nota de Scouting",
+        ]
     )
 
     with tab_mapa:
@@ -263,12 +277,24 @@ try:
                 color="#f8fafc",
                 fontsize=8.5,
                 fontweight="bold",
-                bbox=dict(boxstyle="round,pad=0.18", facecolor="#111827", edgecolor="#475569", linewidth=0.5, alpha=0.85),
+                bbox=dict(
+                    boxstyle="round,pad=0.18",
+                    facecolor="#111827",
+                    edgecolor="#475569",
+                    linewidth=0.5,
+                    alpha=0.85,
+                ),
                 arrowprops=dict(arrowstyle="-", color="#94a3b8", lw=0.7, shrinkA=0, shrinkB=4),
             )
 
-        ax_scat.set_xlabel(f"Eficiencia: {metrica_efi_x} (línea punteada = mediana: {med_x:.2f})", color="#e2e8f0")
-        ax_scat.set_ylabel(f"Volumen: {metrica_vol_y} (línea punteada = mediana: {med_y:.1f})", color="#e2e8f0")
+        ax_scat.set_xlabel(
+            f"Eficiencia: {metrica_efi_x} (línea punteada = mediana: {med_x:.2f})",
+            color="#e2e8f0",
+        )
+        ax_scat.set_ylabel(
+            f"Volumen: {metrica_vol_y} (línea punteada = mediana: {med_y:.1f})",
+            color="#e2e8f0",
+        )
         ax_scat.tick_params(colors="#cbd5e1")
         for spine in ax_scat.spines.values():
             spine.set_color("#334155")
@@ -276,9 +302,127 @@ try:
         st.pyplot(fig_scat, width="stretch")
 
         st.markdown("##### Top 8 de esta muestra (referencia rápida)")
-        cols_rapidas = [c for c in ["player", "squad", "age", "min", metrica_vol_y, metrica_efi_x, "perfil_scouting"] if c in df_filtrado.columns]
+        cols_rapidas = [
+            c
+            for c in ["player", "squad", "age", "min", metrica_vol_y, metrica_efi_x, "perfil_scouting"]
+            if c in df_filtrado.columns
+        ]
         st.dataframe(
             df_filtrado.sort_values(by=[metrica_vol_y, metrica_efi_x], ascending=False)[cols_rapidas].head(8),
+            width="stretch",
+            hide_index=True,
+        )
+
+    with tab_def:
+        st.markdown("#### Continuidad, Minutos y Titularidades")
+        st.caption(
+            "Ideal para evaluar defensas, porteros o jugadores de rol sin forzar métricas de gol/asistencia: "
+            "revisa minutos reales, titularidades y partidos completos dentro del filtro actual."
+        )
+
+        col_d1, col_d2, col_d3 = st.columns([1.4, 1.3, 1.3])
+        with col_d1:
+            metrica_def = st.selectbox(
+                "Ordenar y graficar por:",
+                [c for c in ["min", "starts", "90s", "mp"] if c in df_filtrado.columns],
+                key="p4_def_metrica",
+            )
+        with col_d2:
+            max_barras = max(5, min(20, len(df_filtrado)))
+            default_barras = min(10, len(df_filtrado))
+            top_n_def = st.slider(
+                "Cantidad de jugadores en barras:",
+                min_value=min(5, len(df_filtrado)),
+                max_value=max_barras,
+                value=max(min(5, len(df_filtrado)), default_barras),
+                key="p4_def_top_n",
+            )
+        with col_d3:
+            jugadores_def_disp = df_filtrado["player"].dropna().unique().tolist()
+            idx_def = next(
+                (i for i, j in enumerate(jugadores_def_disp) if "Gerard" in j),
+                0,
+            )
+            jugador_def_sel = st.selectbox(
+                "Destacar jugador:",
+                jugadores_def_disp,
+                index=idx_def,
+                key="p4_def_jug",
+            )
+
+        df_def_sorted = df_filtrado.sort_values(by=[metrica_def, "min"], ascending=False).head(top_n_def).copy()
+        df_def_plot = df_def_sorted.iloc[::-1]
+
+        fig_def, ax_def = plt.subplots(figsize=(9.5, 4.5), facecolor="#111827")
+        ax_def.set_facecolor("#111827")
+
+        colores_barras = [
+            "#38bdf8" if str(p) == jugador_def_sel else "#22c55e"
+            for p in df_def_plot["player"]
+        ]
+        etiquetas_y = [
+            f"{str(r['player'])} ({str(r.get('pos', '-'))})"
+            for _, r in df_def_plot.iterrows()
+        ]
+
+        barras = ax_def.barh(
+            etiquetas_y,
+            df_def_plot[metrica_def],
+            color=colores_barras,
+            edgecolor="#f8fafc",
+            linewidth=0.6,
+            alpha=0.88,
+        )
+
+        max_val_def = float(df_def_plot[metrica_def].max()) if not df_def_plot.empty else 1.0
+        for barra, (_, r_b) in zip(barras, df_def_plot.iterrows()):
+            val = r_b[metrica_def]
+            texto_val = f"{int(val)}" if float(val).is_integer() else f"{val:.1f}"
+            ax_def.text(
+                float(val) + (max_val_def * 0.015),
+                barra.get_y() + barra.get_height() / 2,
+                texto_val,
+                va="center",
+                ha="left",
+                color="#f8fafc",
+                fontsize=8.5,
+                fontweight="bold",
+            )
+
+        ax_def.set_xlabel(f"Métrica de carga: {metrica_def}", color="#e2e8f0")
+        ax_def.tick_params(colors="#cbd5e1")
+        for spine in ax_def.spines.values():
+            spine.set_color("#334155")
+        ax_def.grid(True, axis="x", linestyle=":", alpha=0.2, color="#94a3b8")
+        st.pyplot(fig_def, width="stretch")
+
+        fila_def = df_filtrado[df_filtrado["player"] == jugador_def_sel].iloc[0]
+        mp_val = int(fila_def.get("mp", 0))
+        starts_val = int(fila_def.get("starts", 0))
+        min_val = int(fila_def.get("min", 0))
+        n90_val = float(fila_def.get("90s", 0))
+
+        d1, d2, d3, d4 = st.columns(4)
+        d1.metric("Minutos Jugados", f"{min_val}", f"{n90_val:.1f} noventas")
+        d2.metric("Titularidades", f"{starts_val} / {mp_val}", f"PJ: {mp_val}")
+        d3.metric("Posición / Edad", f"{fila_def.get('pos', '-')}", f"{int(fila_def.get('age', 0))} años")
+        d4.metric(
+            "Club",
+            f"{fila_def.get('squad', '-')}",
+            f"TA: {int(fila_def.get('crdy_total', 0))} | TR: {int(fila_def.get('crdr_total', 0))}",
+        )
+
+        st.markdown("##### Tabla de Carga y Rol (muestra filtrada)")
+        cols_def = [
+            c
+            for c in [
+                "player", "squad", "pos", "age", "mp", "starts", "min", "90s",
+                "crdy_total", "crdr_total", "perfil_scouting",
+            ]
+            if c in df_filtrado.columns
+        ]
+        st.dataframe(
+            df_filtrado.sort_values(by=[metrica_def, "min"], ascending=False)[cols_def],
             width="stretch",
             hide_index=True,
         )
@@ -308,7 +452,11 @@ try:
             key="p4_comp_sel",
         )
         if seleccion_comp:
-            cols_comp = [c for c in ["player", "squad", "pos", "age", "min", "g+a_total", "gls_total", "ast_total", "g+a_p90", "gls_p90", "ast_p90"] if c in df_filtrado.columns]
+            cols_comp = [
+                c
+                for c in ["player", "squad", "pos", "age", "min", "g+a_total", "gls_total", "ast_total", "g+a_p90", "gls_p90", "ast_p90"]
+                if c in df_filtrado.columns
+            ]
             df_comp = df_filtrado[df_filtrado["player"].isin(seleccion_comp)][cols_comp]
             st.dataframe(df_comp, width="stretch", hide_index=True)
 
