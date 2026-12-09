@@ -92,6 +92,67 @@ def clasificar_perfil(row, prom_vol: float, prom_efi: float) -> str:
     return "Base / Desarrollo"
 
 
+@st.cache_data(ttl=120, show_spinner=False)
+def cargar_notas_scouting(jugador: str | None = None) -> pd.DataFrame:
+    if jugador:
+        query = text(
+            """
+            SELECT id, jugador, equipo, liga, temporada, etiqueta, nota, creado_en
+            FROM notas_scouting
+            WHERE jugador = :jugador
+            ORDER BY creado_en DESC, id DESC
+            """
+        )
+        with engine.connect() as conn:
+            return pd.read_sql(query, conn, params={"jugador": jugador})
+
+    query = text(
+        """
+        SELECT id, jugador, equipo, liga, temporada, etiqueta, nota, creado_en
+        FROM notas_scouting
+        ORDER BY creado_en DESC, id DESC
+        """
+    )
+    with engine.connect() as conn:
+        return pd.read_sql(query, conn)
+
+
+def guardar_nota_scouting(
+    jugador: str,
+    equipo: str,
+    liga: str,
+    temporada: str,
+    etiqueta: str,
+    nota: str,
+) -> None:
+    insert_query = text(
+        """
+        INSERT INTO notas_scouting (jugador, equipo, liga, temporada, etiqueta, nota)
+        VALUES (:jugador, :equipo, :liga, :temporada, :etiqueta, :nota)
+        """
+    )
+    with engine.begin() as conn:
+        conn.execute(
+            insert_query,
+            {
+                "jugador": jugador,
+                "equipo": equipo,
+                "liga": liga,
+                "temporada": temporada,
+                "etiqueta": etiqueta,
+                "nota": nota.strip(),
+            },
+        )
+    cargar_notas_scouting.clear()
+
+
+def eliminar_nota_scouting(nota_id: int) -> None:
+    delete_query = text("DELETE FROM notas_scouting WHERE id = :nota_id")
+    with engine.begin() as conn:
+        conn.execute(delete_query, {"nota_id": int(nota_id)})
+    cargar_notas_scouting.clear()
+
+
 # ---------------------------------------------------------
 # 2. FILTROS PRINCIPALES DE SCOUTING
 # ---------------------------------------------------------
@@ -461,7 +522,7 @@ try:
             st.dataframe(df_comp, width="stretch", hide_index=True)
 
     with tab_notas:
-        st.markdown("#### Borrador de Mini Análisis desde el Filtro Actual")
+        st.markdown("#### Cuaderno de Scouting Persistente")
         jugadores_nota = df_filtrado["player"].dropna().unique().tolist()
         jugador_foco = st.selectbox("Jugador principal del análisis:", jugadores_nota, key="p4_nota_jug")
         fila_jug = df_filtrado[df_filtrado["player"] == jugador_foco].iloc[0]
@@ -471,16 +532,59 @@ try:
         c_n2.metric("Volumen G+A", f"{int(fila_jug.get('g+a_total', 0))}", f"{int(fila_jug.get('gls_total', 0))}G / {int(fila_jug.get('ast_total', 0))}A")
         c_n3.metric("Eficiencia G+A/90", f"{fila_jug.get('g+a_p90', 0):.2f}", fila_jug.get("perfil_scouting", ""))
 
-        nota_texto = st.text_area(
-            "Tu lectura de scouting (contexto, muestra, vigencia y rol):",
-            height=130,
-            placeholder=f"Ej. {jugador_foco} ({fila_jug.get('squad', '')}) acumula {int(fila_jug.get('min', 0))} min en {temporada_sel} con {fila_jug.get('g+a_p90', 0):.2f} G+A/90...",
-            key="p4_nota_texto",
+        with st.form(key="form_guardar_nota", clear_on_submit=True):
+            etiqueta_sel = st.selectbox(
+                "Etiqueta de seguimiento:",
+                ["Seguimiento", "Perfil interesante", "Revisar video", "Muestra corta / Precaución"],
+            )
+            nota_texto = st.text_area(
+                "Tu lectura de scouting (contexto, muestra, vigencia y rol):",
+                height=130,
+                placeholder=f"Ej. {jugador_foco} ({fila_jug.get('squad', '')}) acumula {int(fila_jug.get('min', 0))} min en {temporada_sel} con {fila_jug.get('g+a_p90', 0):.2f} G+A/90...",
+            )
+            enviado = st.form_submit_button("💾 Guardar nota en Supabase")
+
+            if enviado:
+                if not nota_texto.strip():
+                    st.warning("Escribe una nota antes de guardar.")
+                else:
+                    guardar_nota_scouting(
+                        jugador=str(jugador_foco),
+                        equipo=str(fila_jug.get("squad", "")),
+                        liga=str(liga_sel),
+                        temporada=str(temporada_sel),
+                        etiqueta=etiqueta_sel,
+                        nota=nota_texto,
+                    )
+                    st.success("Nota guardada en Supabase.")
+                    st.rerun()
+
+        st.markdown("---")
+        st.markdown("##### Notas guardadas")
+        solo_jugador_actual = st.checkbox(
+            f"Mostrar solo notas de {jugador_foco}",
+            value=True,
+            key="p4_solo_jug_nota",
         )
-        if nota_texto.strip():
-            st.markdown("---")
-            st.markdown("**Vista previa de tu análisis:**")
-            st.write(nota_texto)
+
+        df_notas = cargar_notas_scouting(str(jugador_foco) if solo_jugador_actual else None)
+        if df_notas.empty:
+            st.info("Aún no hay notas guardadas para este filtro.")
+        else:
+            for _, row_n in df_notas.iterrows():
+                col_txt, col_btn = st.columns([8.5, 1.5])
+                with col_txt:
+                    st.markdown(
+                        f"**{row_n['jugador']}** · *{row_n['equipo']}* ({row_n['liga']} · {row_n['temporada']}) — "
+                        f"`{row_n['etiqueta']}`"
+                    )
+                    st.write(row_n["nota"])
+                    st.caption(f"Guardado: {row_n['creado_en']}")
+                with col_btn:
+                    if st.button("🗑️", key=f"del_nota_{row_n['id']}", help="Eliminar nota"):
+                        eliminar_nota_scouting(int(row_n["id"]))
+                        st.rerun()
+                st.divider()
 
 except Exception as e:
     st.error(f"No se pudo conectar o procesar los datos en este momento ({e}). Verifica `.env` y la conexión con Supabase.")
