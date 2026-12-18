@@ -4,7 +4,7 @@ import ScraperFC as sfc
 from sqlalchemy import text
 from database.connection import engine
 
-ligas = [
+LIGAS_EUROPA = [
     "Spain La Liga",
     "England Premier League",
     "UEFA Champions League",
@@ -13,8 +13,11 @@ ligas = [
     "France Ligue 1",
 ]
 
-# Temporada objetivo a descargar y actualizar en Supabase
-temporadas = ["2026-2027"]
+# Cada temporada apunta a las competiciones que usan ese formato de calendario.
+COMPETENCIAS_POR_TEMPORADA: dict[str, list[str]] = {
+    "2026-2027": LIGAS_EUROPA,
+    "2026": ["USA MLS"],
+}
 
 
 def limpiar_columnas_sql(df: pd.DataFrame) -> pd.DataFrame:
@@ -49,6 +52,7 @@ def limpiar_columnas_sql(df: pd.DataFrame) -> pd.DataFrame:
         .str.replace("/", "_per_", regex=False)
     )
 
+    df = df.loc[:, df.columns != ""]
     df = df.loc[:, ~df.columns.duplicated()]
     return df
 
@@ -107,7 +111,7 @@ def guardar_liga_en_supabase(df_liga: pd.DataFrame, temp: str, liga: str, cols_d
         conn.commit()
 
 
-def actualizar_supabase():
+def actualizar_supabase(solo_temporadas: list[str] | None = None):
     print("Iniciando actualizar_supabase...")
     scraper = sfc.FBref()
 
@@ -116,11 +120,16 @@ def actualizar_supabase():
             text("SELECT * FROM estadisticas_fbref LIMIT 1"), conn
         ).columns.tolist()
 
-    for temp in temporadas:
+    items = COMPETENCIAS_POR_TEMPORADA.items()
+    if solo_temporadas is not None:
+        permitidas = set(solo_temporadas)
+        items = [(t, l) for t, l in items if t in permitidas]
+
+    for temp, ligas_temp in items:
         actualizadas = 0
         print(f"\n================ TEMPORADA {temp} ================")
 
-        for idx, liga in enumerate(ligas):
+        for idx, liga in enumerate(ligas_temp):
             try:
                 print(f"⏳ Descargando {liga} ({temp}) desde FBref...")
                 datos_dict = scraper.scrape_stats(temp, liga, "standard")
@@ -141,14 +150,16 @@ def actualizar_supabase():
             except Exception as e:
                 print(f"⚠️ Error en {liga} ({temp}): {e}")
 
-            if idx < len(ligas) - 1:
+            if idx < len(ligas_temp) - 1:
                 time.sleep(8)
 
         if actualizadas > 0:
-            print(f"\n🎉 Temporada '{temp}': {actualizadas}/{len(ligas)} ligas actualizadas en Supabase.")
+            print(f"\n🎉 Temporada '{temp}': {actualizadas}/{len(ligas_temp)} ligas actualizadas en Supabase.")
         else:
             print(f"\n❌ No se pudo actualizar ninguna liga para la temporada {temp}.")
 
 
 if __name__ == "__main__":
-    actualizar_supabase()
+    # Para cargar solo MLS hoy sin re-descargar Europa:
+    # cambia la línea de abajo a actualizar_supabase(solo_temporadas=["2026"])
+    actualizar_supabase(solo_temporadas=["2026"])

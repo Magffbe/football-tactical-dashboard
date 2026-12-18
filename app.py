@@ -9,7 +9,7 @@ from database.connection import engine
 # 1. CONFIGURACIÓN GENERAL Y ESTILOS RESPONSIVE
 # ---------------------------------------------------------
 st.set_page_config(
-    page_title="Football Scouting Analytics | Ligas Europeas",
+    page_title="Football Scouting Analytics | Europa & MLS",
     page_icon="⚽",
     layout="wide",
 )
@@ -42,10 +42,20 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.title("⚽ Plataforma de Scouting — Ligas Europeas")
+st.title("⚽ Plataforma de Scouting — Europa & MLS")
 st.caption(
-    "Evaluación de perfiles en ligas europeas: cruce entre volumen (_total), eficiencia (_p90), minutos y edad."
+    "Evaluación de perfiles en competiciones europeas y MLS: cruce entre volumen (_total), eficiencia (_p90), minutos y edad."
 )
+
+TEMPORADAS_POR_LIGA: dict[str, list[str]] = {
+    "Spain La Liga": ["2026-2027", "2025-2026"],
+    "England Premier League": ["2026-2027", "2025-2026"],
+    "UEFA Champions League": ["2026-2027", "2025-2026"],
+    "Italy Serie A": ["2026-2027", "2025-2026"],
+    "Germany Bundesliga": ["2026-2027", "2025-2026"],
+    "France Ligue 1": ["2026-2027", "2025-2026"],
+    "USA MLS": ["2026"],
+}
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -90,6 +100,38 @@ def clasificar_perfil(row, prom_vol: float, prom_efi: float) -> str:
     if vol >= prom_vol and efi < prom_efi:
         return "Volumen / Acumulación"
     return "Base / Desarrollo"
+
+
+def auditar_muestra(df_base: pd.DataFrame, df_activo: pd.DataFrame) -> dict:
+    total_base = len(df_base)
+    total_activo = len(df_activo)
+    retencion_pct = (total_activo / total_base * 100) if total_base else 0.0
+
+    jugadores_unicos = (
+        int(df_activo["player"].nunique()) if "player" in df_activo.columns else 0
+    )
+    edad_cero = (
+        int((df_activo["age"] <= 0).sum()) if "age" in df_activo.columns else 0
+    )
+    min_cero_base = (
+        int((df_base["min"] <= 0).sum()) if "min" in df_base.columns else 0
+    )
+
+    duplicados_activo = 0
+    if {"player", "squad"}.issubset(df_activo.columns) and not df_activo.empty:
+        duplicados_activo = int(
+            df_activo.duplicated(subset=["player", "squad"], keep=False).sum()
+        )
+
+    return {
+        "total_base": total_base,
+        "total_activo": total_activo,
+        "retencion_pct": retencion_pct,
+        "jugadores_unicos": jugadores_unicos,
+        "edad_cero": edad_cero,
+        "min_cero_base": min_cero_base,
+        "duplicados_activo": duplicados_activo,
+    }
 
 
 @st.cache_data(ttl=120, show_spinner=False)
@@ -153,6 +195,88 @@ def eliminar_nota_scouting(nota_id: int) -> None:
     cargar_notas_scouting.clear()
 
 
+@st.cache_data(ttl=120, show_spinner=False)
+def cargar_shortlist_scouting() -> pd.DataFrame:
+    query = text(
+        """
+        SELECT id, jugador, equipo, liga, temporada, pos, age, min,
+               g_a_total, g_a_p90, prioridad, motivo, creado_en
+        FROM shortlist_scouting
+        ORDER BY
+            CASE prioridad
+                WHEN 'Alta' THEN 1
+                WHEN 'Media' THEN 2
+                ELSE 3
+            END,
+            creado_en DESC, id DESC
+        """
+    )
+    with engine.connect() as conn:
+        return pd.read_sql(query, conn)
+
+
+def guardar_en_shortlist(
+    jugador: str,
+    equipo: str,
+    liga: str,
+    temporada: str,
+    pos: str,
+    age: int,
+    min_jugados: int,
+    g_a_total: float,
+    g_a_p90: float,
+    prioridad: str,
+    motivo: str,
+) -> None:
+    query = text(
+        """
+        INSERT INTO shortlist_scouting (
+            jugador, equipo, liga, temporada, pos, age, min,
+            g_a_total, g_a_p90, prioridad, motivo
+        )
+        VALUES (
+            :jugador, :equipo, :liga, :temporada, :pos, :age, :min,
+            :g_a_total, :g_a_p90, :prioridad, :motivo
+        )
+        ON CONFLICT (jugador, liga, temporada)
+        DO UPDATE SET
+            equipo = EXCLUDED.equipo,
+            pos = EXCLUDED.pos,
+            age = EXCLUDED.age,
+            min = EXCLUDED.min,
+            g_a_total = EXCLUDED.g_a_total,
+            g_a_p90 = EXCLUDED.g_a_p90,
+            prioridad = EXCLUDED.prioridad,
+            motivo = EXCLUDED.motivo
+        """
+    )
+    with engine.begin() as conn:
+        conn.execute(
+            query,
+            {
+                "jugador": jugador,
+                "equipo": equipo,
+                "liga": liga,
+                "temporada": temporada,
+                "pos": pos,
+                "age": int(age),
+                "min": int(min_jugados),
+                "g_a_total": float(g_a_total),
+                "g_a_p90": float(g_a_p90),
+                "prioridad": prioridad,
+                "motivo": motivo.strip(),
+            },
+        )
+    cargar_shortlist_scouting.clear()
+
+
+def eliminar_de_shortlist(shortlist_id: int) -> None:
+    query = text("DELETE FROM shortlist_scouting WHERE id = :shortlist_id")
+    with engine.begin() as conn:
+        conn.execute(query, {"shortlist_id": int(shortlist_id)})
+    cargar_shortlist_scouting.clear()
+
+
 # ---------------------------------------------------------
 # 2. FILTROS PRINCIPALES DE SCOUTING
 # ---------------------------------------------------------
@@ -160,22 +284,16 @@ col_f1, col_f2, col_f3 = st.columns([2.2, 1.5, 1.3])
 with col_f1:
     liga_sel = st.selectbox(
         "Competición",
-        [
-            "Spain La Liga",
-            "England Premier League",
-            "UEFA Champions League",
-            "Italy Serie A",
-            "Germany Bundesliga",
-            "France Ligue 1",
-        ],
+        list(TEMPORADAS_POR_LIGA.keys()),
         key="p4_liga",
     )
+temporadas_disp = TEMPORADAS_POR_LIGA.get(liga_sel, ["2026-2027"])
 with col_f2:
     temporada_sel = st.selectbox(
         "Temporada",
-        ["2026-2027", "2025-2026"],
+        temporadas_disp,
         index=0,
-        key="p4_temp",
+        key=f"p4_temp_{liga_sel}",
     )
 with col_f3:
     min_minutos = st.number_input(
@@ -186,6 +304,11 @@ with col_f3:
         step=90,
         key="p4_mins",
     )
+
+if liga_sel == "USA MLS":
+    st.caption("Contexto de calendario: USA MLS utiliza corte anual (temporada 2026). Compara medianas dentro de la liga, no contra Europa.")
+else:
+    st.caption("Contexto de calendario: competición europea en formato partido (temporadas 2026-2027 / 2025-2026).")
 
 try:
     with st.spinner(f"Consultando {liga_sel} ({temporada_sel})..."):
@@ -262,6 +385,32 @@ try:
     k2.metric("🔥 Líder en Volumen (G+A)", f"{top_vol['player']} ({int(top_vol['g+a_total'])})", top_vol.get("squad", ""))
     k3.metric("⚡ Mayor Eficiencia G+A/90", f"{top_efi['player']} ({top_efi['g+a_p90']:.2f})", top_efi.get("squad", ""))
     k4.metric("⚽ Máximo Goleador", f"{top_gol['player']} ({int(top_gol['gls_total'])})", top_gol.get("squad", ""))
+
+    audit = auditar_muestra(df_liga, df_filtrado)
+    if audit["total_activo"] < 15:
+        st.warning(
+            f"⚠️ Muestra pequeña ({audit['total_activo']} registros): las medianas del cuadrante "
+            "pueden ser sensibles a valores atípicos."
+        )
+
+    with st.expander("🩺 Calidad de muestra y esquema", expanded=False):
+        a1, a2, a3, a4 = st.columns(4)
+        a1.metric(
+            "Retención de filtros",
+            f"{audit['retencion_pct']:.1f}%",
+            f"{audit['total_activo']} / {audit['total_base']} filas",
+        )
+        a2.metric("Jugadores únicos", f"{audit['jugadores_unicos']}", "En muestra activa")
+        a3.metric("Edad = 0 / Nula", f"{audit['edad_cero']}", "Revisar ficha si > 0")
+        a4.metric(
+            "Duplicados (player, squad)",
+            f"{audit['duplicados_activo']}",
+            f"Base min<=0: {audit['min_cero_base']}",
+        )
+        st.caption(
+            "Índice SQL activo: `idx_estadisticas_fbref_liga_temp` en `(liga, temporada)`. "
+            "Si `jugadores_unicos` es menor que las filas en una liga, revisa transferencias multi-club."
+        )
 
     st.divider()
 
@@ -520,6 +669,84 @@ try:
             ]
             df_comp = df_filtrado[df_filtrado["player"].isin(seleccion_comp)][cols_comp]
             st.dataframe(df_comp, width="stretch", hide_index=True)
+
+        st.divider()
+        st.markdown("#### 📌 Shortlist de Scouting (Persistente)")
+
+        candidatos_shortlist = seleccion_comp if seleccion_comp else jugadores_disp[:1]
+        col_s1, col_s2, col_s3 = st.columns([1.4, 2.6, 1.3])
+        with col_s1:
+            prioridad_sl = st.selectbox(
+                "Prioridad:",
+                ["Alta", "Media", "Seguimiento"],
+                key="p4_sl_prioridad",
+            )
+        with col_s2:
+            motivo_sl = st.text_input(
+                "Motivo breve (opcional):",
+                placeholder="Ej. Perfil Sub-23 para revisar en video",
+                key="p4_sl_motivo",
+            )
+        with col_s3:
+            st.write("")
+            st.write("")
+            guardar_sl_btn = st.button(
+                f"➕ Guardar ({len(candidatos_shortlist)})",
+                key="p4_sl_guardar",
+                width="stretch",
+            )
+
+        if guardar_sl_btn and candidatos_shortlist:
+            for nombre_cand in candidatos_shortlist:
+                fila_c = df_filtrado[df_filtrado["player"] == nombre_cand].iloc[0]
+                guardar_en_shortlist(
+                    jugador=str(nombre_cand),
+                    equipo=str(fila_c.get("squad", "")),
+                    liga=str(liga_sel),
+                    temporada=str(temporada_sel),
+                    pos=str(fila_c.get("pos", "")),
+                    age=int(fila_c.get("age", 0)),
+                    min_jugados=int(fila_c.get("min", 0)),
+                    g_a_total=float(fila_c.get("g+a_total", 0.0)),
+                    g_a_p90=float(fila_c.get("g+a_p90", 0.0)),
+                    prioridad=prioridad_sl,
+                    motivo=motivo_sl,
+                )
+            st.success("Shortlist actualizada en Supabase.")
+            st.rerun()
+
+        df_shortlist = cargar_shortlist_scouting()
+        if df_shortlist.empty:
+            st.info("Tu shortlist está vacía. Selecciona jugadores arriba y guárdalos.")
+        else:
+            st.dataframe(df_shortlist, width="stretch", hide_index=True)
+
+            csv_sl = df_shortlist.to_csv(index=False).encode("utf-8")
+            st.download_button(
+                "⬇️ Exportar Shortlist (CSV)",
+                data=csv_sl,
+                file_name="shortlist_scouting.csv",
+                mime="text/csv",
+                key="p4_sl_csv",
+            )
+
+            col_del1, col_del2 = st.columns([3, 1])
+            opciones_borrar = {
+                f"#{r['id']} — {r['jugador']} ({r['liga']} · {r['temporada']})": int(r["id"])
+                for _, r in df_shortlist.iterrows()
+            }
+            with col_del1:
+                borrar_label = st.selectbox(
+                    "Quitar candidato de la shortlist:",
+                    list(opciones_borrar.keys()),
+                    key="p4_sl_borrar_sel",
+                )
+            with col_del2:
+                st.write("")
+                st.write("")
+                if st.button("🗑️ Quitar", key="p4_sl_borrar_btn", width="stretch"):
+                    eliminar_de_shortlist(opciones_borrar[borrar_label])
+                    st.rerun()
 
     with tab_notas:
         st.markdown("#### Cuaderno de Scouting Persistente")
