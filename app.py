@@ -1,3 +1,4 @@
+import numpy as np
 import streamlit as st
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -132,6 +133,80 @@ def auditar_muestra(df_base: pd.DataFrame, df_activo: pd.DataFrame) -> dict:
         "min_cero_base": min_cero_base,
         "duplicados_activo": duplicados_activo,
     }
+
+
+def calcular_priorizacion_hibrida(
+    df: pd.DataFrame,
+    k_minutos: float = 900.0,
+    w_efi: float = 0.45,
+    w_vol: float = 0.25,
+    w_min: float = 0.15,
+    w_edad: float = 0.15,
+    objetivo_sub23: bool = True,
+) -> pd.DataFrame:
+    out = df.copy()
+    mins = out["min"].clip(lower=0).astype(float)
+    efi_raw = out["g+a_p90"].astype(float)
+    vol_raw = out["g+a_total"].astype(float)
+
+    # Media ponderada por minutos como prior de la muestra (con fallback a media simple)
+    total_mins = float(mins.sum())
+    prior_efi = float((efi_raw * mins).sum() / total_mins) if total_mins > 0 else float(efi_raw.mean())
+
+    # Contracción empírica (shrinkage) hacia la media por minutos jugados
+    peso_shrink = mins / (mins + max(k_minutos, 1.0))
+    out["g+a_p90_adj"] = peso_shrink * efi_raw + (1.0 - peso_shrink) * prior_efi
+
+    # Percentiles (0-100)
+    out["pct_efi_adj"] = out["g+a_p90_adj"].rank(pct=True) * 100.0
+    out["pct_vol"] = vol_raw.rank(pct=True) * 100.0
+    out["pct_min"] = mins.rank(pct=True) * 100.0
+
+    # Factor edad (si age <= 0 se neutraliza en 50)
+    edades = out["age"].astype(float)
+    if objetivo_sub23:
+        factor_edad = np.where(
+            edades <= 0,
+            50.0,
+            np.clip(100.0 - np.maximum(0.0, edades - 21.0) * 6.0, 15.0, 100.0),
+        )
+    else:
+        factor_edad = np.where(
+            edades <= 0,
+            50.0,
+            100.0 - np.abs(edades - 26.0) * 4.5,
+        )
+        factor_edad = np.clip(factor_edad, 20.0, 100.0)
+    out["pct_edad"] = factor_edad
+
+    suma_pesos = max(w_efi + w_vol + w_min + w_edad, 1e-6)
+    wn_efi, wn_vol, wn_min, wn_edad = (
+        w_efi / suma_pesos,
+        w_vol / suma_pesos,
+        w_min / suma_pesos,
+        w_edad / suma_pesos,
+    )
+
+    out["score_prioridad"] = (
+        wn_efi * out["pct_efi_adj"]
+        + wn_vol * out["pct_vol"]
+        + wn_min * out["pct_min"]
+        + wn_edad * out["pct_edad"]
+    )
+
+    # Z-score compuesto -> probabilidad logística calibrada de sostener rendimiento sobre la media
+    media_efi = float(out["g+a_p90_adj"].mean())
+    std_efi = float(out["g+a_p90_adj"].std(ddof=0)) or 1.0
+    media_vol = float(vol_raw.mean())
+    std_vol = float(vol_raw.std(ddof=0)) or 1.0
+
+    z_efi = (out["g+a_p90_adj"] - media_efi) / std_efi
+    z_vol = (vol_raw - media_vol) / std_vol
+    z_conf = np.sqrt(peso_shrink) - 0.5
+    logit = 0.85 * z_efi + 0.45 * z_vol + 0.65 * z_conf
+    out["prob_rendimiento_pct"] = (1.0 / (1.0 + np.exp(-logit))) * 100.0
+
+    return out.sort_values(by=["score_prioridad", "prob_rendimiento_pct"], ascending=False)
 
 
 @st.cache_data(ttl=120, show_spinner=False)
@@ -417,11 +492,12 @@ try:
     # ---------------------------------------------------------
     # 4. PESTAÑAS ANALÍTICAS PARA SCOUTING Y ANÁLISIS
     # ---------------------------------------------------------
-    tab_mapa, tab_def, tab_comp, tab_notas = st.tabs(
+    tab_mapa, tab_def, tab_comp, tab_prio, tab_notas = st.tabs(
         [
             "📈 Volumen vs. Eficiencia",
             "🛡️ Minutos y Rol Defensivo",
             "⚔️ Ranking y Comparador",
+            "🎯 Priorización y Percentiles",
             "📝 Nota de Scouting",
         ]
     )
@@ -747,6 +823,112 @@ try:
                 if st.button("🗑️ Quitar", key="p4_sl_borrar_btn", width="stretch"):
                     eliminar_de_shortlist(opciones_borrar[borrar_label])
                     st.rerun()
+
+    with tab_prio:
+        st.markdown("#### Priorización Híbrida (Percentiles + Shrinkage + Probabilidad)")
+        st.caption(
+            "Combina contracción empírica por minutos (shrinkage) para frenar muestras chicas, "
+            "percentiles dentro de la muestra filtrada y una probabilidad logística relativa de sostener rendimiento."
+        )
+
+        col_p1, col_p2, col_p3 = st.columns([1.4, 1.4, 1.2])
+        with col_p1:
+            k_mins = st.slider(
+                "Minutos de referencia (shrinkage k):",
+                min_value=270,
+                max_value=1800,
+                value=900,
+                step=90,
+                key="p4_k_mins",
+            )
+        with col_p2:
+            enfoque_edad = st.radio(
+                "Enfoque de edad:",
+                ["Sub-23 / Proyección", "Pico competitivo (~26 años)"],
+                horizontal=False,
+                key="p4_enfoque_edad",
+            )
+        with col_p3:
+            top_n_prio = st.slider(
+                "Candidatos a mostrar:",
+                min_value=5,
+                max_value=min(40, max(5, len(df_filtrado))),
+                value=min(15, len(df_filtrado)),
+                key="p4_top_n_prio",
+            )
+
+        with st.expander("Ajustar pesos del Score Compuesto", expanded=False):
+            pw1, pw2, pw3, pw4 = st.columns(4)
+            w_efi = pw1.slider("Eficiencia aj. (%)", 0, 100, 45, step=5, key="p4_w_efi")
+            w_vol = pw2.slider("Volumen G+A (%)", 0, 100, 25, step=5, key="p4_w_vol")
+            w_min = pw3.slider("Minutos (%)", 0, 100, 15, step=5, key="p4_w_min")
+            w_edad = pw4.slider("Factor Edad (%)", 0, 100, 15, step=5, key="p4_w_edad")
+
+        df_prio = calcular_priorizacion_hibrida(
+            df_filtrado,
+            k_minutos=float(k_mins),
+            w_efi=float(w_efi),
+            w_vol=float(w_vol),
+            w_min=float(w_min),
+            w_edad=float(w_edad),
+            objetivo_sub23=(enfoque_edad == "Sub-23 / Proyección"),
+        )
+
+        lider_p = df_prio.iloc[0]
+        m1, m2, m3 = st.columns(3)
+        m1.metric("🏆 Top Score Prioridad", f"{lider_p['player']}", f"{lider_p['score_prioridad']:.1f} / 100")
+        m2.metric("🎯 Prob. Rendimiento Relativa", f"{lider_p['prob_rendimiento_pct']:.1f}%", f"G+A/90 aj: {lider_p['g+a_p90_adj']:.2f}")
+        m3.metric("📊 Percentil Eficiencia Aj.", f"P{lider_p['pct_efi_adj']:.0f}", f"{lider_p['squad']} · {int(lider_p['age'])}a")
+
+        cols_prio = [
+            c
+            for c in [
+                "player", "squad", "pos", "age", "min",
+                "g+a_total", "g+a_p90", "g+a_p90_adj",
+                "pct_efi_adj", "pct_vol", "pct_min", "pct_edad",
+                "score_prioridad", "prob_rendimiento_pct",
+            ]
+            if c in df_prio.columns
+        ]
+        df_prio_top = df_prio[cols_prio].head(top_n_prio).copy()
+        for col_r in ["g+a_p90", "g+a_p90_adj"]:
+            if col_r in df_prio_top.columns:
+                df_prio_top[col_r] = df_prio_top[col_r].round(2)
+        for col_p in ["pct_efi_adj", "pct_vol", "pct_min", "pct_edad", "score_prioridad", "prob_rendimiento_pct"]:
+            if col_p in df_prio_top.columns:
+                df_prio_top[col_p] = df_prio_top[col_p].round(1)
+
+        st.dataframe(df_prio_top, width="stretch", hide_index=True)
+
+        st.markdown("##### Enviar candidato priorizado al Shortlist")
+        cand_prio_list = df_prio_top["player"].tolist()
+        cp1, cp2, cp3 = st.columns([2.2, 1.4, 1.2])
+        with cp1:
+            jug_prio_sel = st.selectbox("Jugador:", cand_prio_list, key="p4_prio_sl_jug")
+        with cp2:
+            prio_prio_sel = st.selectbox("Prioridad:", ["Alta", "Media", "Seguimiento"], key="p4_prio_sl_prio")
+        with cp3:
+            st.write("")
+            st.write("")
+            if st.button("➕ A Shortlist", key="p4_prio_sl_btn", width="stretch"):
+                fila_p = df_filtrado[df_filtrado["player"] == jug_prio_sel].iloc[0]
+                prob_val = float(df_prio[df_prio["player"] == jug_prio_sel]["prob_rendimiento_pct"].iloc[0])
+                score_val = float(df_prio[df_prio["player"] == jug_prio_sel]["score_prioridad"].iloc[0])
+                guardar_en_shortlist(
+                    jugador=str(jug_prio_sel),
+                    equipo=str(fila_p.get("squad", "")),
+                    liga=str(liga_sel),
+                    temporada=str(temporada_sel),
+                    pos=str(fila_p.get("pos", "")),
+                    age=int(fila_p.get("age", 0)),
+                    min_jugados=int(fila_p.get("min", 0)),
+                    g_a_total=float(fila_p.get("g+a_total", 0.0)),
+                    g_a_p90=float(fila_p.get("g+a_p90", 0.0)),
+                    prioridad=prio_prio_sel,
+                    motivo=f"Score {score_val:.1f} | Prob {prob_val:.1f}% ({enfoque_edad})",
+                )
+                st.success(f"{jug_prio_sel} guardado en Shortlist.")
+                st.rerun()
 
     with tab_notas:
         st.markdown("#### Cuaderno de Scouting Persistente")
